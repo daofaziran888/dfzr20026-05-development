@@ -13,6 +13,26 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.dispatch_quota import (
+    blocked_detail,
+    claim_quota_fields,
+    consume_receipt,
+    eligibility_payload,
+    ensure_quota_tables,
+    find_receipt,
+    issue_receipt,
+    limit_state,
+    normalize_business_date,
+    record_allocation,
+    requested_business_date,
+    requested_receipt_value,
+    requested_task_value,
+    requested_worker,
+    target_allows,
+    usage_snapshot,
+    wait_budget,
+)
+
 router = APIRouter(prefix="/api/business", tags=["业务工作流"])
 
 
@@ -21,11 +41,47 @@ class DispatchRequest(BaseModel):
     task_ref: str = Field(min_length=1, description="关联任务编号")
     message: str = Field(min_length=1, max_length=2000, description="派发消息内容")
     priority: int = Field(default=1, ge=1, le=5, description="优先级1-5")
+    target_endpoint: str | None = Field(
+        default=None, description="目标接收端；留空按路由规则匹配"
+    )
+    target_endpoints: list[str] | None = Field(
+        default=None, description="可执行本任务的接收端列表"
+    )
 
 
 class ClaimRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=100, description="领取端名称")
+    worker: str = Field(default="", max_length=100, description="领取端名称")
     worker_id: str = Field(default="", description="领取端标识")
+    endpoint: str | None = Field(default=None, description="领取端名称别名")
+    receiver: str | None = Field(default=None, description="领取端名称别名")
+    receipt: str | None = Field(default=None, description="资格回执令牌")
+    receipt_token: str | None = Field(default=None, description="资格回执令牌")
+    eligibility_receipt: str | None = Field(default=None, description="资格回执令牌")
+    token: str | None = Field(default=None, description="资格回执令牌")
+    business_date: str | None = Field(default=None, description="业务日 YYYY-MM-DD")
+    business_day: str | None = Field(default=None, description="业务日 YYYY-MM-DD")
+    task_id: str | None = Field(default=None, description="希望领取的任务编号")
+    task_ref: str | None = Field(default=None, description="希望领取的关联任务编号")
+    reference: str | None = Field(default=None, description="希望领取的任务编号")
+    preferred_task: str | None = Field(default=None, description="希望领取的任务")
+    task: str | None = Field(default=None, description="希望领取的任务")
+    wait_rounds: int | None = Field(default=None, ge=0, le=20, description="短等轮数")
+    wait_seconds: float | None = Field(default=None, ge=0, le=10, description="短等秒数")
+    wait_ms: float | None = Field(default=None, ge=0, le=10000, description="短等毫秒")
+    wait: bool | None = Field(default=None, description="是否短等一轮")
+    short_wait: bool | None = Field(default=None, description="是否短等一轮")
+
+
+class EligibilityRequest(BaseModel):
+    worker: str = Field(default="", max_length=100, description="接收端名称")
+    worker_id: str = Field(default="", description="接收端标识")
+    endpoint: str | None = Field(default=None, description="接收端名称别名")
+    receiver: str | None = Field(default=None, description="接收端名称别名")
+    business_date: str | None = Field(default=None, description="业务日 YYYY-MM-DD")
+    business_day: str | None = Field(default=None, description="业务日 YYYY-MM-DD")
+    wait_rounds: int | None = Field(default=None, ge=0, le=20, description="短等轮数")
+    wait_seconds: float | None = Field(default=None, ge=0, le=10, description="短等秒数")
+    wait: bool | None = Field(default=None, description="是否短等一轮")
 
 
 class AckRequest(BaseModel):
@@ -75,6 +131,7 @@ def dispatch_db():
                 "UNIQUE(message_type, endpoint_name)"
                 ")"
             )
+            ensure_quota_tables(conn)
             conn.execute("BEGIN IMMEDIATE")
             yield conn
     finally:
@@ -91,12 +148,127 @@ def _resolve_endpoint(message_type: str, conn) -> str | None:
     return row["endpoint_name"] if row else None
 
 
+def _concurrent_used(conn, worker: str, now: float) -> int:
+    """实际并发占用：仍在租约有效期内、尚未完成的任务数。"""
+
+    row = conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE worker=? AND status='claimed' AND lease_until>?",
+        (worker, now),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _clear_expired(conn, now: float) -> None:
+    conn.execute(
+        "UPDATE tasks SET status='pending',worker=NULL,token=NULL,"
+        "lease_until=NULL,dispatched_at=NULL "
+        "WHERE status='claimed' AND lease_until<=?",
+        (now,),
+    )
+
+
+def _target_label(targets: list[str] | None, fallback: str | None) -> str | None:
+    if targets:
+        return ",".join(str(item).strip() for item in targets if str(item).strip())
+    return fallback
+
+
+def _eligible_tasks(conn, worker: str, wanted: str | None):
+    """当前状态下该接收端可执行的任务，按优先级排序。
+
+    可执行接收端由派发时的目标端点列表决定；列表为空即待路由，任何端都可执行。
+    指定了期望任务但它已被别的端领走时，同一笔请求可以改领另一笔合资格任务。
+    """
+
+    candidates = conn.execute(
+        "SELECT * FROM tasks WHERE status='pending' OR (status='claimed' AND lease_until<=?) "
+        "ORDER BY priority DESC, created_at, id",
+        (time.time(),),
+    ).fetchall()
+    candidates = [row for row in candidates if target_allows(row["target_endpoint"], worker)]
+    if wanted:
+        preferred = [
+            row for row in candidates
+            if wanted in (str(row["task_id"]), str(row["task_ref"])) or wanted == str(row["id"])
+        ]
+        if preferred:
+            return preferred
+    return candidates
+
+
+def _claim_response(conn, row, worker: str, business_date: str, now: float) -> dict[str, Any]:
+    token = uuid4().hex
+    lease_until = now + 3600  # 60 minutes
+    conn.execute(
+        "UPDATE tasks SET status='claimed',worker=?,token=?,lease_until=?,"
+        "dispatched_at=? WHERE id=?",
+        (worker, token, lease_until, now, row["id"]),
+    )
+    record_allocation(conn, worker, business_date, str(row["task_id"]), now)
+    snapshot = usage_snapshot(
+        conn,
+        worker,
+        business_date,
+        _concurrent_used(conn, worker, now),
+        exclude_task=str(row["task_id"]),
+    )
+    return {
+        "ok": True,
+        "worker": worker,
+        "endpoint": worker,
+        "receiver": worker,
+        "business_date": business_date,
+        "business_day": business_date,
+        "id": row["id"],
+        "task_id": row["task_id"],
+        "task_ref": row["task_ref"],
+        "task_type": row["task_type"],
+        "token": token,
+        "lease_token": token,
+        "lease_until": lease_until,
+        "lease_until_readable": datetime.fromtimestamp(lease_until).isoformat(),
+        **claim_quota_fields(snapshot),
+    }
+
+
+@router.post("/eligibility")
+def check_eligibility(req: EligibilityRequest):
+    """接收资格核验：按接收端与业务日检查每日额度和并发占用。"""
+
+    with dispatch_db() as conn:
+        now = time.time()
+        worker = requested_worker(req)
+        business_date = normalize_business_date(requested_business_date(req))
+        if not worker:
+            raise HTTPException(400, detail="缺少接收端名称")
+        _clear_expired(conn, now)
+        snapshot = usage_snapshot(conn, worker, business_date, _concurrent_used(conn, worker, now))
+        limit = limit_state(snapshot)
+        token = issue_receipt(
+            conn,
+            worker,
+            business_date,
+            eligible=limit is None,
+            limit_kind=None if limit is None else limit["kind"],
+            now=now,
+        )
+        return eligibility_payload(
+            worker=worker,
+            business_date=business_date,
+            token=token,
+            snapshot=snapshot,
+            limit=limit,
+        )
+
+
 @router.post("/dispatch")
 def create_dispatch(req: DispatchRequest):
     """创建派发任务：根据消息类型自动匹配目标端并入队"""
     with dispatch_db() as conn:
         task_id = f"TASK-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
-        target = _resolve_endpoint(req.task_type, conn)
+        target = _target_label(req.target_endpoints, req.target_endpoint) or _resolve_endpoint(
+            req.task_type, conn
+        )
         now = time.time()
         conn.execute(
             "INSERT INTO tasks(task_id,task_type,task_ref,message,priority,target_endpoint,"
@@ -113,34 +285,86 @@ def create_dispatch(req: DispatchRequest):
         }
 
 
+def _receipt_context(conn, req: ClaimRequest):
+    """回执令牌、接收端与业务日：回执可补齐请求中未重复声明的信息。"""
+
+    receipt_token = requested_receipt_value(req)
+    receipt_row = None
+    if receipt_token:
+        receipt_row = find_receipt(conn, receipt_token)
+        if receipt_row is None:
+            raise HTTPException(409, detail="资格回执无效或不存在")
+    worker = requested_worker(req, receipt_row)
+    business_date = requested_business_date(req)
+    if receipt_row is not None:
+        if not worker:
+            worker = str(receipt_row["worker"])
+        if not business_date:
+            business_date = str(receipt_row["business_date"])
+        elif normalize_business_date(business_date) != str(receipt_row["business_date"]):
+            raise HTTPException(409, detail="资格回执与本次业务日不一致")
+        if str(receipt_row["worker"]) != worker:
+            raise HTTPException(409, detail="资格回执不属于该接收端")
+    return receipt_token, receipt_row, worker, normalize_business_date(business_date)
+
+
+def _acquire_with_receipt(conn, req: ClaimRequest):
+    """一次领取尝试；返回 (响应, 限制信息)，没有可办任务时响应为 None。"""
+
+    now = time.time()
+    _clear_expired(conn, now)
+    receipt_token, receipt_row, worker, business_date = _receipt_context(conn, req)
+    if not worker:
+        raise HTTPException(400, detail="缺少接收端名称")
+    if receipt_row is not None and receipt_row["consumed_at"] is not None:
+        # 回执只能用于一次有效领取；再次出示时仍按当前实际占用重新核验。
+        receipt_token = None
+    tasks = _eligible_tasks(conn, worker, requested_task_value(req))
+    snapshot = usage_snapshot(conn, worker, business_date, _concurrent_used(conn, worker, now))
+    limit = limit_state(snapshot)
+    if limit is not None:
+        return None, blocked_detail(limit, snapshot, "blocked")
+    if tasks:
+        row = tasks[0]
+        if receipt_token:
+            consume_receipt(conn, receipt_token, str(row["task_id"]), now)
+        response = _claim_response(conn, row, worker, business_date, now)
+        response.update(
+            {
+                "limit": None,
+                "limit_type": None,
+                "actual_limit": None,
+                "receipt": receipt_token,
+                "receipt_token": receipt_token,
+                "eligibility_receipt": receipt_token,
+            }
+        )
+        return response, None
+    return None, None
+
+
 @router.post("/claim")
 def claim_task(req: ClaimRequest):
-    """领取任务：分配租约令牌，设置60分钟默认有效期"""
-    with dispatch_db() as conn:
-        now = time.time()
-        row = conn.execute(
-            "SELECT id,task_id,task_type,message FROM tasks "
-            "WHERE status='pending' OR (status='claimed' AND lease_until<=?) "
-            "ORDER BY priority DESC, created_at LIMIT 1",
-            (now,),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(409, detail="暂无可领取的任务")
-        token = uuid4().hex
-        lease_until = now + 3600  # 60 minutes
-        conn.execute(
-            "UPDATE tasks SET status='claimed',worker=?,token=?,lease_until=?,"
-            "dispatched_at=? WHERE id=?",
-            (req.worker or req.worker_id, token, lease_until, now, row["id"]),
-        )
-        return {
-            "ok": True,
-            "task_id": row["task_id"],
-            "task_type": row["task_type"],
-            "token": token,
-            "lease_until": lease_until,
-            "lease_until_readable": datetime.fromtimestamp(lease_until).isoformat(),
-        }
+    """领取任务：先用资格回执核验额度，再分配租约令牌。
+
+    资格回执与领取在同一写事务中核验；本次没有可办任务而上限收紧时，
+    可以按 wait_rounds/wait_seconds 短等一轮，等待其他任务的完成回执释放占用。
+    """
+
+    deadline = time.time() + wait_budget(req)
+    while True:
+        with dispatch_db() as conn:
+            response, blocked = _acquire_with_receipt(conn, req)
+        if response is not None:
+            return response
+        if time.time() >= deadline:
+            break
+        time.sleep(min(0.1, max(0.0, deadline - time.time())))
+
+    if blocked is not None:
+        raise HTTPException(409, detail=blocked)
+
+    raise HTTPException(409, detail="暂无可领取的任务")
 
 
 @router.post("/ack")
@@ -149,11 +373,23 @@ def acknowledge_task(req: AckRequest):
     with dispatch_db() as conn:
         now = time.time()
         row = conn.execute(
-            "SELECT * FROM tasks WHERE token=? AND status='claimed'", (req.token,)
+            "SELECT * FROM tasks WHERE token=? AND (status='claimed' OR status='completed')",
+            (req.token,),
         ).fetchone()
         if row is None:
             raise HTTPException(404, detail="租约无效或任务不存在")
-        if row["lease_until"] < now:
+        if row["status"] == "completed":
+            # 重复投递相同完成回执：返回原结果，不再重复释放其它任务的占用。
+            return {
+                "ok": True,
+                "task_id": row["task_id"],
+                "status": "completed",
+                "replayed": True,
+                "dispatch_to_complete_hours": round(
+                    (now - row["created_at"]) / 3600, 2
+                ),
+            }
+        if (row["lease_until"] or 0) < now:
             raise HTTPException(409, detail="租约已过期，请重新领取")
         conn.execute(
             "UPDATE tasks SET status='completed',result=?,summary=?,completed_at=? "
@@ -164,6 +400,7 @@ def acknowledge_task(req: AckRequest):
             "ok": True,
             "task_id": row["task_id"],
             "status": "completed",
+            "released_concurrent": True,
             "dispatch_to_complete_hours": round(
                 (now - row["created_at"]) / 3600, 2
             ),
